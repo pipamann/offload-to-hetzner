@@ -47,7 +47,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 STATE = Path(os.environ.get("OFFLOAD_STATE_DIR", "~/.local/state/offload-to-hetzner")).expanduser()
 _PROJECT = []  # cache for project_id()
 PREFIX = "offload-"
@@ -1560,6 +1560,13 @@ def cmd_exec(a):
     sys.exit(r.returncode)
 
 
+def cmd_ssh_args(a):
+    """The SSH command line for a task's server as a JSON array, for a tool that drives the server itself.
+    That tool bypasses the upload and command-line scan, so what it sends is its own responsibility."""
+    task = task_name(a.task)
+    print(json.dumps(ssh_args(task, use(task))))
+
+
 def show_tail(task, info, job, n):
     remote(task, info, 'tail -n "$2" "$1"', f"{JOBS}/{job}.log", str(n), check=False)
 
@@ -1730,6 +1737,8 @@ def main():
     s.add_argument("task")
     s.add_argument("--detach", metavar="JOB")
     s.add_argument("--cwd")
+    s = sub.add_parser("ssh-args")
+    s.add_argument("task")
     s = sub.add_parser("wait")
     s.add_argument("task")
     s.add_argument("job")
@@ -1769,13 +1778,15 @@ def main():
     refresh_bin()
     if a.cmd in ("sweep", "sweeper"):  # sweep loads the token itself and logs a missing one
         return {"sweep": cmd_sweep, "sweeper": cmd_sweeper}[a.cmd](a)
+    if a.cmd == "ssh-args":  # local state only: no cloud token needed
+        return cmd_ssh_args(a)
     token = resolve_token()
     if not token:
         die(f"no Hetzner Cloud token: set ${TOKEN_VAR} (or name another variable in OFFLOAD_TOKEN_VAR), list a file that "
             f"defines it in OFFLOAD_SECRET_FILES, or create an hcloud context (`hcloud context create <name>`). Nothing done.")
     use_token(token)  # for hcloud and the watchdog: environment only, never a command line
     {"types": cmd_types, "create": cmd_create, "push": cmd_push, "put": cmd_put, "get": cmd_get, "exec": cmd_exec, "wait": cmd_wait,
-     "logs": cmd_logs, "ls": cmd_ls, "rm": cmd_rm, "clean": cmd_clean, "base": cmd_base}[a.cmd](a)
+     "ssh-args": cmd_ssh_args, "logs": cmd_logs, "ls": cmd_ls, "rm": cmd_rm, "clean": cmd_clean, "base": cmd_base}[a.cmd](a)
 
 
 if __name__ == "__main__":

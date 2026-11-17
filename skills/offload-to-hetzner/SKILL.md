@@ -9,7 +9,7 @@ description: >
   to Vercel's offload-to-sandbox: every server gets its own SSH key, labels, an expiry and a watchdog, and a cx53
   (16 cores, 32 GB) costs about 0.05 EUR per hour.
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
   homepage: https://github.com/pipamann/offload-to-hetzner
 ---
 
@@ -151,6 +151,10 @@ until it is deleted. `$O types` prints the live price of every type on sale at i
   run it with `run_in_background: true`.
 - `logs <task> <job> [-n 40] [-f]` shows the log; `-f` follows it until the job ends.
 - Multi-line work is easier as a script: write it locally, `put` it, and run it. Easier to quote, review and rerun.
+- `ssh-args <task>` prints the SSH command line for the task's server as a JSON array (strict host key, the task's
+  own key, root), for a tool that drives the server itself, such as one streaming files or stdin over SSH. What
+  goes through it skips the upload and command-line scan, so that tool decides what may leave the Mac. It needs no
+  cloud token, and it does not hold the task while that tool works: do not `rm` or `clean` the task meanwhile.
 
 ## Base snapshot (optional)
 
