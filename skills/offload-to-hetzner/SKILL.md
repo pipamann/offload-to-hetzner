@@ -9,7 +9,7 @@ description: >
   to Vercel's offload-to-sandbox: every server gets its own SSH key, labels, an expiry and a watchdog, and a cx53
   (16 cores, 32 GB) costs about 0.05 EUR per hour.
 metadata:
-  version: "1.2.0"
+  version: "1.2.1"
   homepage: https://github.com/pipamann/offload-to-hetzner
 ---
 
@@ -38,11 +38,12 @@ Offload: Docker builds and stacks, VMs, test matrices and full suites, long buil
 indexing, anything that fills RAM or disk, and several independent tasks at once (one server each).
 
 Keep local: editing, git, quick focused tests, lint and type checks, orchestration, macOS-only tools, anything
-interactive, and anything that needs data that must not leave the machine (next section).
+interactive, and secrets (next section).
 
 ## What may go to the server
 
-Secrets and customer data stay local. Upload code, sanitized exports and harmless test data only.
+Secrets and credentials stay local. Customer data may be uploaded to Hetzner Cloud when covered by a Data Processing
+Agreement (AVV/DPA, default locations are EU: `fsn1`, `nbg1`, `hel1`); delete the server once the task is done.
 
 Every upload (`push`, `put`, a `--setup` script) and every command line passes a scan first, and nothing is sent
 when it finds something. Uploads are packed on the Mac from exactly the bytes the scan read, so a file another agent
@@ -53,10 +54,12 @@ changes in the meantime cannot slip through. The scan looks at contents, file an
   project's own `.env*` files (in the folder, the current folder, and up to three levels below the git root);
 - common token formats (private key blocks, GitHub, GitLab, Slack, AWS, Stripe live, Google, `sk-` API keys);
 - file names that suggest credentials (`.env.production`, `*.pem`, `*.key`, `id_ed25519`, `credentials.json`,
-  `*.tfstate` ...) or data dumps (`*.sql`, `*.dump`, `*.sqlite`, `*.db`, `*.bak`).
+  `*.tfstate` ...).
 
-The scan prints the file and the variable name, never the value. It cannot see secrets that are neither known
-locally nor in a known format, and it cannot recognise customer data in ordinary files: that needs your judgment.
+The scan prints the file and the variable name, never the value. It scans plain files and `.gz`/`.tgz` streams; it
+cannot see secrets that are neither known locally nor in a known format, or secrets inside other compressed binary
+formats (such as custom-format `.dump` or `.zip`). Data and database files (`*.sql`, `*.db`, etc.) are no longer
+blocked by extension.
 For a false positive, check the file, then pass `--allow <path or glob>` (repeatable).
 
 Commands, `--cwd` and remote paths are scanned too, because your shell expands `"$VAR"` before `offload` sees it.

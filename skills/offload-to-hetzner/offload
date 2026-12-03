@@ -44,10 +44,11 @@ import tarfile
 import tempfile
 import time
 import unicodedata
+import zlib
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 STATE = Path(os.environ.get("OFFLOAD_STATE_DIR", "~/.local/state/offload-to-hetzner")).expanduser()
 _PROJECT = []  # cache for project_id()
 PREFIX = "offload-"
@@ -178,7 +179,6 @@ TOKEN_RE = re.compile(
 SECRET_FILE_RE = re.compile(
     r"(^|/)(\.env(\.(?!(example|sample|template|dist)$)[^/]+)?|[^/]*\.(pem|key|p12|pfx|jks|keystore|kdbx|tfstate)"
     r"|id_(rsa|dsa|ecdsa|ed25519)|\.netrc|\.pgpass|credentials(\.json)?|service[-_]account[^/]*\.json)$", re.I)
-DATA_FILE_RE = re.compile(r"\.(sql|sql\.gz|dump|sqlite3?|db|bak)$", re.I)
 SHELL_EXPANSION_RE = re.compile(r"[A-Za-z0-9_{(@*#?$!\-]")
 
 
@@ -466,11 +466,58 @@ def find_secret(data, values, rx):
     return None
 
 
-class ScanReader:
-    """Hands a file to the archive and scans exactly the bytes that go into it."""
+_GZ_CHUNK = 256 * 1024
+MAX_GZ_SCAN_BYTES = 256 * 1024 * 1024
 
-    def __init__(self, f, values, rx, overlap):
-        self.f, self.values, self.rx, self.overlap, self.tail, self.why = f, values, rx, overlap, b"", None
+
+class ScanReader:
+    """Hands a file to the archive and scans exactly the bytes that go into it (plus decompressed bytes for .gz)."""
+
+    def __init__(self, f, values, rx, overlap, gzip_scan=False):
+        self.f, self.values, self.rx, self.overlap = f, values, rx, overlap
+        self.tail, self.why = b"", None
+        self._gz = zlib.decompressobj(16 + zlib.MAX_WBITS) if gzip_scan else None
+        self._gz_tail, self._gz_total, self._gz_started = b"", 0, False
+
+    def _scan_gz_chunk(self, chunk):
+        if not chunk:
+            return
+        self._gz_total += len(chunk)
+        if self._gz_total > MAX_GZ_SCAN_BYTES:
+            self.why = f"gzip content exceeds {MAX_GZ_SCAN_BYTES // (1024 * 1024)} MB secret-scan limit"
+            return
+        buf = self._gz_tail + chunk
+        self.why = find_secret(buf, self.values, self.rx)
+        self._gz_tail = buf[-self.overlap:]
+
+    def _feed_gz(self, data):
+        pending = data
+        try:
+            while pending and not self.why:
+                if not self._gz_started:
+                    pending = pending.lstrip(b"\x00")
+                    if not pending:
+                        break
+                self._gz_started = True
+                chunk = self._gz.decompress(pending, _GZ_CHUNK)
+                self._scan_gz_chunk(chunk)
+                if self._gz.eof:
+                    pending = self._gz.unused_data
+                    self._gz = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    self._gz_started = False
+                else:
+                    pending = self._gz.unconsumed_tail
+        except zlib.error:
+            self.why = "gzip stream could not be decoded for secret scan"
+
+    def finish(self):
+        if self._gz and not self.why and self._gz_started:
+            try:
+                self._scan_gz_chunk(self._gz.flush())
+                if not self._gz.eof and not self.why:
+                    self.why = "gzip stream is truncated and could not be fully scanned"
+            except zlib.error:
+                self.why = "gzip stream could not be decoded for secret scan"
 
     def read(self, n=-1):
         data = self.f.read(n)
@@ -478,6 +525,10 @@ class ScanReader:
             buf = self.tail + data
             self.why = find_secret(buf, self.values, self.rx)
             self.tail = buf[-self.overlap:]
+            if self._gz and not self.why:
+                self._feed_gz(data)
+        elif not data:
+            self.finish()
         return data
 
 
@@ -492,8 +543,6 @@ def redact(text, values, rx):
 def name_hit(rel, values, rx):
     if SECRET_FILE_RE.search(rel):
         return "file name suggests credentials"
-    if DATA_FILE_RE.search(rel):
-        return "database dump or data file (customer data stays on the Mac)"
     if why := find_secret(rel.encode(errors="surrogateescape"), values, rx):
         return f"the name {why}"
     return None
@@ -510,9 +559,9 @@ def report(hits, files, size, values, allowed):
 
 def pack(base, files, allow, dirs=()):
     """Builds the upload as a .tar.gz on this Mac from exactly the bytes the scan saw, so a file changed afterwards
-    cannot slip through, and blocks it when a name suggests credentials or data dumps, or a name, a link target or
-    content holds a known secret value or a common token format. Blind to secrets that are neither known here nor in a
-    known format: customer data needs judgment. Returns the archive's path; the caller deletes it."""
+    cannot slip through, and blocks it when a name suggests credentials, or a name, a link target or content holds a
+    known secret value or a common token format. Blind to secrets that are neither known here nor in a known format.
+    Returns the archive's path; the caller deletes it."""
     values, rx = secret_matchers(base)
     overlap = max([len(v) for v in values] + [200])
     hits, allowed, size = [], 0, 0
@@ -541,13 +590,16 @@ def pack(base, files, allow, dirs=()):
                 elif info.isreg():
                     size += info.size
                     with open(base / rel, "rb") as f:
-                        reader = ScanReader(f, values, rx, overlap) if check else f
+                        gzip_scan = rel.lower().endswith((".gz", ".tgz"))
+                        reader = ScanReader(f, values, rx, overlap, gzip_scan=gzip_scan) if check else f
                         try:
                             tf.addfile(info, reader)
                         except OSError:
                             die(f"{redact(rel, values, rx)} changed while it was packed; nothing uploaded, try again")
-                    if check and reader.why:
-                        hits.append(f"{redact(rel, values, rx)}: {reader.why}")
+                    if check:
+                        reader.finish()
+                        if reader.why:
+                            hits.append(f"{redact(rel, values, rx)}: {reader.why}")
     except BaseException:
         os.unlink(out)
         raise

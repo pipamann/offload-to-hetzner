@@ -157,8 +157,7 @@ increase") can be approved within seconds.
   is welcome as a pull request.
 - While your Mac sleeps, is off or offline, nothing deletes anything. A forgotten server bills until the Mac is
   back; end every task with `offload rm`.
-- The secret scan cannot recognise secrets it does not know and that have no known format, or customer data in
-  ordinary files.
+- The secret scan cannot recognise secrets it does not know and that have no known format.
 - Hetzner bills every started hour, even for a five-minute server.
 - Hetzner has restricted the creation of new cloud servers since June 2026 for new customers and some existing
   ones, citing hardware shortages. If `create` is refused although your limits allow it, that is why.
