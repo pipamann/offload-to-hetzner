@@ -9,7 +9,7 @@ description: >
   to Vercel's offload-to-sandbox: every server gets its own SSH key, labels, an expiry and a watchdog, and a cx53
   (16 cores, 32 GB) costs about 0.05 EUR per hour.
 metadata:
-  version: "1.3.0"
+  version: "1.3.1"
   homepage: https://github.com/pipamann/offload-to-hetzner
 ---
 
@@ -228,8 +228,10 @@ Hetzner has no automatic expiry, so `offload` brings its own, in three layers:
 - `clean`, `rm` and the safety net delete only servers labelled `managed-by=offload-to-hetzner`, never other
   servers in the same project. Snapshots are never removed by `clean`.
 - **Servers made without offload** (a test instance that must outlive 24 h, needs open ports or other access) are
-  outside offload's lifetime. Create them with the label `delete-after=YYYY-MM-DD`, the last day they are needed
-  (`hcloud server create ... --label delete-after=2026-12-18`; to extend: `hcloud server add-label --overwrite <name>
+  outside offload's lifetime, so ask the user before creating one (purpose, server type, cost per day, last day
+  needed) and again before moving its date. Create them with the label `delete-after=YYYY-MM-DD`, the last day
+  they are needed (`hcloud server create ... --label delete-after=2026-12-18`; to extend:
+  `hcloud server add-label --overwrite <name>
   delete-after=<date>`). From the day after, the sweeper shows a macOS notification naming each such server (at once,
   then at most every 6 hours) and `create` prints a warning, until the server is deleted or the label moved. Neither
   deletes it: ask the user. A server without the label gets no reminder. The sweeper checks its own token's project;
