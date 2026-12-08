@@ -68,7 +68,9 @@ about making that hard to get wrong:
   meanwhile. A launchd job (the sweeper) runs every 15 minutes and after login, and deletes what a reboot or crash
   left behind, with a macOS notification. `rm` checks that server and key are really gone before it says so.
 - **Only its own servers.** Everything it deletes carries the label `managed-by=offload-to-hetzner`; your other
-  servers in the same project are never touched.
+  servers in the same project are never deleted. A server you made yourself with the label
+  `delete-after=YYYY-MM-DD` gets a reminder instead: once that day has passed, the sweeper shows a notification
+  naming it until you delete it or move the date.
 - **Secrets stay home.** Every upload and every remote command line is scanned for the values of your secret
   environment variables, your project's `.env` files and common token formats, in contents, file names and link
   targets. Uploads are packed from exactly the bytes that were scanned. Nothing is sent when the scan finds

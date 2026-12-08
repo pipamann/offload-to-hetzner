@@ -6,7 +6,7 @@ $HCLOUD_TOKEN, or the variable named in $OFFLOAD_TOKEN_VAR, looked up in the env
 $OFFLOAD_SECRET_FILES, then in hcloud's active context. The token travels only as an environment variable, never on
 a command line. Every server gets its own SSH key, labels for owner, task, run and expiry, and a watchdog on this Mac
 that deletes server and key at the expiry time, also right after the Mac wakes up. A launchd job (the sweeper) covers
-reboots and crashes.
+reboots and crashes, and reminds you of other servers whose `delete-after=YYYY-MM-DD` label date has passed.
 
   offload types [--location fsn1]                       live prices of the server types on sale
   offload create <task> [--type cx53] [--location fsn1] [--ttl 4h] [--from <base>] [--setup docker|<file>]
@@ -48,7 +48,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 STATE = Path(os.environ.get("OFFLOAD_STATE_DIR", "~/.local/state/offload-to-hetzner")).expanduser()
 _PROJECT = []  # cache for project_id()
 PREFIX = "offload-"
@@ -83,6 +83,14 @@ SNAPSHOT_EUR_GB_MONTH = 0.0143  # Hetzner pricing API, 2026-11-09; billed on the
 # dotenv-style files whose values the secret scan blocks; they are also searched for the token (launchd has no shell env)
 SECRET_FILES = [Path(p).expanduser() for p in os.environ.get("OFFLOAD_SECRET_FILES", "").split(":") if p]
 TOKEN_VAR = os.environ.get("OFFLOAD_TOKEN_VAR", "HCLOUD_TOKEN")
+# Servers made without offload (a test instance that must live for days) carry this label with a date; the sweeper and
+# create remind of them once the date has passed, and never delete them. OFFLOAD_REMIND_PROJECTS lists further projects
+# the sweeper also checks (read only), each as an hcloud context or the name of a token variable.
+DELETE_AFTER = "delete-after"
+REMIND_PROJECTS = os.environ.get("OFFLOAD_REMIND_PROJECTS", "").replace(":", " ").split()
+NAME_SETTINGS = {"OFFLOAD_TOKEN_VAR", "OFFLOAD_REMIND_PROJECTS"}  # names of variables or contexts, not secrets
+NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,40}")  # such a name; a token pasted in their place is longer
+REMIND_TIMEOUT = 20  # seconds per reminder lookup: a stalled project must not hold up the sweep for long
 HCLOUD_TIMEOUT = 600  # seconds per hcloud call: hcloud itself has no HTTP timeout, a stalled call must not hang cleanup
 WATCHDOG_MARK = "offload-watchdog"  # in the watchdog's argv, so a reused PID is never taken for it
 
@@ -222,11 +230,12 @@ def use(task):
 
 HELD = None
 
-def hcloud(*args, check=True):
+def hcloud(*args, check=True, token=None, timeout=HCLOUD_TIMEOUT):
+    env = {**os.environ, "HCLOUD_TOKEN": token} if token else None  # another project's token, for reminders only
     try:
-        r = subprocess.run(["hcloud", *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=HCLOUD_TIMEOUT)
+        r = subprocess.run(["hcloud", *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
-        r = subprocess.CompletedProcess(["hcloud", *args], 124, "", f"no answer from the Hetzner API within {HCLOUD_TIMEOUT} s")
+        r = subprocess.CompletedProcess(["hcloud", *args], 124, "", f"no answer from the Hetzner API within {timeout} s")
     except FileNotFoundError:
         die("hcloud not found; install it first (brew install hcloud)")
     if check and r.returncode:
@@ -425,6 +434,8 @@ def secret_values(base):
     def add(value, name):
         # Values under a credential-like name count from 8 characters, numbers included; any other value in a
         # secrets file from 12 characters, without origins, local paths and numbers (fewer false alarms).
+        if name in NAME_SETTINGS and all(NAME_RE.fullmatch(x) for x in (value or "").replace(":", " ").split()):
+            return  # only names: a token pasted there by mistake is still scanned
         named = bool(SECRET_NAME_RE.search(name))
         harmless = HARMLESS_RE.match(value or "") and not (named and value.isdigit())
         if value and len(value) >= (8 if named else 12) and not harmless:
@@ -433,6 +444,10 @@ def secret_values(base):
     for name, value in os.environ.items():
         if SECRET_NAME_RE.search(name):
             add(value, name)
+    for name, token in remind_tokens():  # a reminder project's token may sit under a name that does not look secret
+        add(token, name)
+        if not NAME_RE.fullmatch(name):  # or be pasted into the setting itself
+            add(name, "OFFLOAD_REMIND_PROJECTS")
     for path, strict in [(p, True) for p in SECRET_FILES] + [(p, False) for p in project_env_files(base)]:
         if not path.exists():
             say(f"secret scan: {path} not found, scanning without it")
@@ -777,8 +792,12 @@ def cmd_create(a):
     shutil.which("ssh-keygen") or die("ssh-keygen not found (it comes with macOS)")
     if not sweeper_installed():
         warn("the sweeper is not installed (`offload sweeper install`): after a reboot or crash nothing would delete this server")
-    if name in {s["name"] for s in hjson("server", "list") or []}:
+    everything = hjson("server", "list") or []
+    if name in {s["name"] for s in everything}:
         die(f"{name} already exists. Use it, or remove it first with `offload rm {task}`. Nothing changed.")
+    if due := [text for _, text in past_delete_after(everything)]:
+        warn(f"still billing in this project although past their {DELETE_AFTER} date: {', '.join(due)}. Tell the user; "
+             f"delete them or move the label if they are still needed")
     stype = hjson("server-type", "describe", a.type)
     image = IMAGE
     if a.base:
@@ -1032,6 +1051,58 @@ def cmd_clean(a):
     sys.exit(0 if ok else 1)
 
 
+def past_delete_after(rows, where=""):
+    """Servers not made by offload whose delete-after date (YYYY-MM-DD, kept through that day) has passed, as
+    (id, "name (delete-after date)"). A value that is no date counts as passed: a typo must not hide a server."""
+    today, due = datetime.now().date(), []
+    for s in rows:
+        labels = s.get("labels") or {}
+        value = labels.get(DELETE_AFTER)
+        if value is None or labels.get("managed-by") == "offload-to-hetzner":
+            continue
+        with contextlib.suppress(ValueError):
+            if datetime.strptime(value, "%Y-%m-%d").date() >= today:
+                continue
+        due.append((s["id"], f"{s['name']} ({DELETE_AFTER} {value}{where})"))
+    return due
+
+
+_REMIND = []  # cache for remind_tokens(), filled before use_token() replaces HCLOUD_TOKEN
+
+
+def remind_tokens():
+    """(name, token) for each entry of OFFLOAD_REMIND_PROJECTS: the token of the hcloud context of that name, else of
+    the variable of that name (environment, then the files of OFFLOAD_SECRET_FILES). First called before use_token()
+    sets HCLOUD_TOKEN, which one of these variables may be named."""
+    if not _REMIND:
+        _REMIND.append([(name, token_from_context(name) or os.environ.get(name) or token_from_files(name))
+                        for name in REMIND_PROJECTS])
+    return _REMIND[0]
+
+
+def shown(name):
+    """An entry of OFFLOAD_REMIND_PROJECTS as messages show it: a token pasted there by mistake is never echoed."""
+    return name if NAME_RE.fullmatch(name) else "an entry that is no name (a pasted token?)"
+
+
+def due_reminders(projects):
+    """Reads the delete-after servers of each (name, token) project; name None is the main project. Returns (servers past
+    their date as (id, text), errors). Read only: nothing here deletes anything."""
+    due, seen, errors = [], set(), []
+    for name, token in projects:
+        if not token:
+            errors.append(f"no token for {shown(name)} (hcloud context, environment or OFFLOAD_SECRET_FILES)")
+            continue
+        r = hcloud("server", "list", "-l", DELETE_AFTER, "-o", "json", check=False, token=token, timeout=REMIND_TIMEOUT)
+        if r.returncode:
+            errors.append(f"servers of {name or 'the main project'} not readable: {r.stderr.strip()[:200]}")
+            continue
+        rows = [s for s in json.loads(r.stdout or "null") or [] if s["id"] not in seen]  # two entries, one project
+        seen |= {s["id"] for s in rows}
+        due += past_delete_after(rows, f", project {name}" if name else "")
+    return due, errors
+
+
 # ---------------------------------------------------------------- sweeper (launchd)
 
 SWEEPER_LABEL = "com.github.pipamann.offload-to-hetzner.sweeper"
@@ -1042,7 +1113,7 @@ SWEEP_GRACE = 2 * 60  # the server's own watchdog goes first; the sweeper handle
 LOG_MAX = 256 * 1024
 
 
-def token_from_files():
+def token_from_files(var=TOKEN_VAR):
     """The token variable from the files in $OFFLOAD_SECRET_FILES, read as text, never executed."""
     for path in SECRET_FILES:
         try:
@@ -1051,7 +1122,7 @@ def token_from_files():
             continue
         found = None
         for line in lines:  # like `source`, the last usable assignment in a file wins
-            if m := re.match(rf"\s*(?:export\s+)?{re.escape(TOKEN_VAR)}\s*=(.*)", line):
+            if m := re.match(rf"\s*(?:export\s+)?{re.escape(var)}\s*=(.*)", line):
                 try:
                     found = shell_value(m.group(1)) or found  # empty, or a $REFERENCE whose value is unknown: keep looking
                 except ValueError:
@@ -1073,9 +1144,10 @@ def active_context():
     return os.environ.get("HCLOUD_CONTEXT") or hcloud_config().get("active_context")
 
 
-def token_from_context():
-    """The token of hcloud's active context (`hcloud context create`), as hcloud itself would pick it."""
-    active = active_context()
+def token_from_context(name=None):
+    """The token of hcloud's active context (`hcloud context create`), as hcloud itself would pick it, or of the
+    context of that name."""
+    active = name or active_context()
     return next((c.get("token") for c in hcloud_config().get("contexts", []) if c.get("name") == active and c.get("token")), None)
 
 
@@ -1151,8 +1223,9 @@ def notify(message):
 def cmd_sweep(a):
     """Run by launchd at login and at :00, :15, :30 and :45 (`offload sweeper install`); a tick missed during sleep runs
     on wake. Deletes servers more than 2 minutes past their expiry, orphaned keys and stale local state: what a watchdog
-    killed by a reboot or crash leaves behind. Notifies when it had to delete a server, and when cleanup keeps failing
-    (two runs in a row, only if offload servers may exist, at most every 6 hours)."""
+    killed by a reboot or crash leaves behind. Notifies when it had to delete a server, when other servers are past
+    their delete-after date (each at most every 6 hours; they are never deleted), and when cleanup or that check keeps
+    failing (two runs in a row, only if there is something to watch, at most every 6 hours)."""
     log, state_file = STATE / "sweeper.log", STATE / "sweeper-state.json"
     rotate(log)
     rotate(STATE / "sweeper-launchd.log")
@@ -1161,6 +1234,7 @@ def cmd_sweep(a):
     except (OSError, ValueError):
         st = {}
     out, ok, removed, left, seen = io.StringIO(), False, [], [], None
+    extra = remind_tokens()  # before use_token(): one of these variables may be named HCLOUD_TOKEN itself
     token = resolve_token()
     if not token:
         out.write(f"no token: ${TOKEN_VAR} is not in the files of OFFLOAD_SECRET_FILES and hcloud has no active context\n")
@@ -1183,29 +1257,57 @@ def cmd_sweep(a):
         except Exception as err:  # noqa: BLE001 (logged, and counted as a failed run)
             out.write(f"error: {err!r}\n")
             ok = False
-    ok = ok and not left
+    due, remind_errors = [], []
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        try:  # the other projects have their own tokens: checked even without the main one
+            due, remind_errors = due_reminders(([(None, token)] if token else []) + extra)
+        except SystemExit:  # die() inside wrote the reason into out
+            remind_errors = [f"{DELETE_AFTER} check failed"]
+        except Exception as err:  # noqa: BLE001
+            remind_errors = [f"{DELETE_AFTER} check failed: {err!r}"]
+    out.writelines(f"{e}\n" for e in remind_errors)
+    ok = ok and not left  # cleanup alone
+    all_ok = ok and not remind_errors
     now = time.time()
     local_state = any((d / "info.json").exists() for d in STATE.iterdir() if d.is_dir())
     if seen is not None:  # whenever the list was readable, also on a failed run
         st["servers_seen"] = seen
-    if ok:
+    if all_ok:
         st["failures"] = 0
         status = f"ok, deleted {', '.join(removed)}" if removed else "ok, nothing to do"
     else:
         st["failures"] = st.get("failures", 0) + 1
         status = f"FAILED ({st['failures']} runs in a row)" + (f", still past expiry: {', '.join(left)}" if left else "")
+    if due:
+        status += f"; past {DELETE_AFTER}: {', '.join(text for _, text in due)}"
     message = f"Deleted {', '.join(removed)}: past its expiry and its watchdog was gone (reboot or crash?)." if removed else ""
-    if (not ok and st["failures"] >= 2 and (local_state or left or st.get("servers_seen")) and now - st.get("notified", 0) > 6 * 3600):
-        message += (" " if message else "") + (f"Still billing: {', '.join(left)}. " if left else "") + \
-            f"Cleanup keeps failing; see {log}"
-        st["notified"] = now
+    reminded = st.get("reminded") if isinstance(st.get("reminded"), dict) else {}  # server ID -> its last notification
+    pending = [(sid, text) for sid, text in due if now - reminded.get(str(sid), 0) > 6 * 3600]
+    if pending:
+        message += (" " if message else "") + (f"Past their {DELETE_AFTER} date and still billing: "
+                                               f"{', '.join(text for _, text in pending)}. "
+                                               f"Delete them, or move the label if they are still needed.")
+    # A working cleanup proves the Mac is online: a failing delete-after check then means a wrong token or setting. Its
+    # alert has its own cooldown, so it never holds back a cleanup alert.
+    watched = local_state or left or st.get("servers_seen") or reminded or ok
+    cooldown = "remind_notified" if ok else "notified"
+    if not all_ok and st["failures"] >= 2 and watched and now - st.get(cooldown, 0) > 6 * 3600:
+        message += (" " if message else "") + (
+            f"Cannot check servers for their {DELETE_AFTER} date: {remind_errors[0]}" if ok else
+            (f"Still billing: {', '.join(left)}. " if left else "") + f"Cleanup keeps failing; see {log}")
+        st[cooldown] = now
+    sent = notify(message) if message else None
     if message:
-        status += f"; notified (osascript {notify(message)})"
+        status += f"; notified (osascript {sent})"
+    if sent == 0:  # an overdue server whose notification failed is tried again on the next run
+        reminded.update(dict.fromkeys((str(sid) for sid, _ in pending), now))
+    current = {str(sid) for sid, _ in due}
+    st["reminded"] = {k: t for k, t in reminded.items() if k in current or remind_errors or not token}  # unread: kept
     details = " | ".join(line.strip() for line in out.getvalue().splitlines() if line.strip())
     with open(log, "a") as f:
-        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {status}" + (f" :: {details}" if details and (removed or not ok) else "") + "\n")
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {status}" + (f" :: {details}" if details and (removed or not all_ok) else "") + "\n")
     state_file.write_text(json.dumps(st))
-    sys.exit(0 if ok else 1)
+    sys.exit(0 if all_ok else 1)
 
 
 # The Python that installed the sweeper first, then any 3.11+ on the PATH: survives Homebrew moving to a new Python
@@ -1228,6 +1330,8 @@ def sweeper_plist():
     env = {"PATH": ":".join(dict.fromkeys(dirs)), "OFFLOAD_STATE_DIR": str(STATE), "OFFLOAD_TOKEN_VAR": TOKEN_VAR}
     if SECRET_FILES:
         env["OFFLOAD_SECRET_FILES"] = ":".join(str(p.resolve()) for p in SECRET_FILES)  # launchd runs from /
+    if REMIND_PROJECTS:
+        env["OFFLOAD_REMIND_PROJECTS"] = " ".join(REMIND_PROJECTS)
     for name in ("HCLOUD_CONFIG", "HCLOUD_CONTEXT"):
         if os.environ.get(name):
             env[name] = os.environ[name]
@@ -1256,6 +1360,9 @@ def cmd_sweeper(a):
             die(f"the sweeper runs without your shell's environment, so it cannot see ${TOKEN_VAR} there. Put the token "
                 f"into a file listed in OFFLOAD_SECRET_FILES (a line {TOKEN_VAR}=...), or into an hcloud context "
                 f"(`hcloud context create <name>`), then install again. Nothing changed.")
+        if missing := [shown(x) for x in REMIND_PROJECTS if not (token_from_context(x) or token_from_files(x))]:
+            die(f"OFFLOAD_REMIND_PROJECTS names {', '.join(missing)}, which is neither an hcloud context nor a variable in a "
+                f"file of OFFLOAD_SECRET_FILES; the sweeper could not read that project. Nothing changed.")
         new_plist = plistlib.dumps(sweeper_plist())
         install_bin()
     if a.action in ("install", "uninstall"):
@@ -1836,6 +1943,7 @@ def main():
     if not token:
         die(f"no Hetzner Cloud token: set ${TOKEN_VAR} (or name another variable in OFFLOAD_TOKEN_VAR), list a file that "
             f"defines it in OFFLOAD_SECRET_FILES, or create an hcloud context (`hcloud context create <name>`). Nothing done.")
+    remind_tokens()  # before HCLOUD_TOKEN changes: the secret scan needs these tokens too
     use_token(token)  # for hcloud and the watchdog: environment only, never a command line
     {"types": cmd_types, "create": cmd_create, "push": cmd_push, "put": cmd_put, "get": cmd_get, "exec": cmd_exec, "wait": cmd_wait,
      "ssh-args": cmd_ssh_args, "logs": cmd_logs, "ls": cmd_ls, "rm": cmd_rm, "clean": cmd_clean, "base": cmd_base}[a.cmd](a)

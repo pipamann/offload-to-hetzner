@@ -9,7 +9,7 @@ description: >
   to Vercel's offload-to-sandbox: every server gets its own SSH key, labels, an expiry and a watchdog, and a cx53
   (16 cores, 32 GB) costs about 0.05 EUR per hour.
 metadata:
-  version: "1.2.1"
+  version: "1.3.0"
   homepage: https://github.com/pipamann/offload-to-hetzner
 ---
 
@@ -225,8 +225,16 @@ Hetzner has no automatic expiry, so `offload` brings its own, in three layers:
   session (owner `cc-<session id>` in Claude Code, else `$OFFLOAD_OWNER`, else your login name), `clean --owner
   <owner>` those of another owner, `clean --all` every offload server; use `--all` only when no other agent is
   working.
-- `clean`, `rm` and the safety net touch only servers labelled `managed-by=offload-to-hetzner`, never other
+- `clean`, `rm` and the safety net delete only servers labelled `managed-by=offload-to-hetzner`, never other
   servers in the same project. Snapshots are never removed by `clean`.
+- **Servers made without offload** (a test instance that must outlive 24 h, needs open ports or other access) are
+  outside offload's lifetime. Create them with the label `delete-after=YYYY-MM-DD`, the last day they are needed
+  (`hcloud server create ... --label delete-after=2026-12-18`; to extend: `hcloud server add-label --overwrite <name>
+  delete-after=<date>`). From the day after, the sweeper shows a macOS notification naming each such server (at once,
+  then at most every 6 hours) and `create` prints a warning, until the server is deleted or the label moved. Neither
+  deletes it: ask the user. A server without the label gets no reminder. The sweeper checks its own token's project;
+  `OFFLOAD_REMIND_PROJECTS` lists further projects it checks too, read only, each as an hcloud context or the name of
+  a token variable defined in a file of `OFFLOAD_SECRET_FILES`. Run `offload sweeper install` again after changing it.
 - Confirm at the end that `hcloud server list` and `hcloud ssh-key list` show no `offload-` entries.
 
 ## Parallel work
@@ -256,6 +264,7 @@ branch on the same server.
 |---|---|---|
 | `OFFLOAD_TOKEN_VAR` | `HCLOUD_TOKEN` | name of the variable that holds the Hetzner token |
 | `OFFLOAD_SECRET_FILES` | (none) | colon-separated dotenv files: their values are blocked from uploads, and the token is looked up there |
+| `OFFLOAD_REMIND_PROJECTS` | (none) | further projects (hcloud contexts or token variable names) the sweeper checks for servers past their `delete-after` date |
 | `OFFLOAD_STATE_DIR` | `~/.local/state/offload-to-hetzner` | keys, logs, watchdog and sweeper state |
 | `OFFLOAD_TYPE` | `cx53` | default server type for `create` |
 | `OFFLOAD_LOCATIONS` | `fsn1 nbg1 hel1` | locations `create` may use, cheapest first |
