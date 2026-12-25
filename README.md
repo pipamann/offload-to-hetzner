@@ -47,7 +47,8 @@ something simpler is enough:
 
 - **One project, steady load:** keep one server. A Hetzner auction server (dedicated hardware for a flat monthly
   price) or a cloud server that stays on needs no creating and no cleanup; give your agent SSH access and you are
-  done.
+  done. If you get there over time, `offload rm` tells you: it adds a line once the last 30 days cost more than
+  Hetzner's cheapest dedicated server with 8 cores and 64 GB RAM.
 - **The whole session on a server:** Claude Code can run a session on a remote machine over SSH, from the desktop
   app or with `claude` in a terminal on the server. Then nothing heavy runs on the Mac in the first place. The
   server runs all month, though, and whatever exists only on your Mac (its browser, local files, the keychain) is
@@ -146,6 +147,7 @@ before creating it. `offload --help` lists every command:
 | `exec <task> [--detach <job>] [--cwd <dir>] -- '<cmd>'` | run now, or as a background job that survives dropped connections |
 | `wait` / `logs` | wait for a job and get its exit status; show or follow its log |
 | `ls` / `rm` / `clean` | list with cost so far; delete and verify; remove expired or orphaned resources |
+| `costs` | what the last 30 days cost, next to the live price of a dedicated server |
 | `sweeper install\|status\|uninstall` | the launchd safety net |
 | `base create\|ls\|rm` | snapshots to start servers from |
 

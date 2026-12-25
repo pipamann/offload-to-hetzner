@@ -9,7 +9,7 @@ description: >
   to Vercel's offload-to-sandbox: every server gets its own SSH key, labels, an expiry and a watchdog, and a cx53
   (16 cores, 32 GB) costs about 0.05 EUR per hour.
 metadata:
-  version: "1.3.1"
+  version: "1.4.0"
   homepage: https://github.com/pipamann/offload-to-hetzner
 ---
 
@@ -218,6 +218,11 @@ Hetzner has no automatic expiry, so `offload` brings its own, in three layers:
   forgotten; `rm --forget <task>` drops its local key, state and watchdog without asking Hetzner, for a server you
   know is gone.
 - `ls` shows every offload server in the project with owner, expiry, cost so far, and whether its key is here.
+- `costs` shows how many servers this Mac deleted in the last 30 days, what they cost (IPv4 included, without VAT), the
+  share of types with 8 or more cores, and the price of Hetzner's cheapest dedicated server with at least 8 cores and
+  64 GB RAM, read live from hetzner.com. Every deletion adds a line to `<state>/costs.jsonl`, whether `rm`, the
+  watchdog or the sweeper did it. When the 30 days cost more than that server, `rm` adds a line saying so: pass it on
+  to the user.
 - `clean` removes servers past their expiry, keys without a server, and local state of vanished servers; it skips
   tasks another command is working on (push, put, get, exec, wait and logs hold their task while they run, so `rm`
   and `clean` never pull a server out from under them; stop a background `wait` before `rm`), so it is safe at any
@@ -267,7 +272,7 @@ branch on the same server.
 | `OFFLOAD_TOKEN_VAR` | `HCLOUD_TOKEN` | name of the variable that holds the Hetzner token |
 | `OFFLOAD_SECRET_FILES` | (none) | colon-separated dotenv files: their values are blocked from uploads, and the token is looked up there |
 | `OFFLOAD_REMIND_PROJECTS` | (none) | further projects (hcloud contexts or token variable names) the sweeper checks for servers past their `delete-after` date |
-| `OFFLOAD_STATE_DIR` | `~/.local/state/offload-to-hetzner` | keys, logs, watchdog and sweeper state |
+| `OFFLOAD_STATE_DIR` | `~/.local/state/offload-to-hetzner` | keys, logs, costs, watchdog and sweeper state |
 | `OFFLOAD_TYPE` | `cx53` | default server type for `create` |
 | `OFFLOAD_LOCATIONS` | `fsn1 nbg1 hel1` | locations `create` may use, cheapest first |
 | `OFFLOAD_KEEP` | `node_modules .venv` | folders `push` keeps on the server |

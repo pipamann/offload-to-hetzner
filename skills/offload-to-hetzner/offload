@@ -19,6 +19,7 @@ reboots and crashes, and reminds you of other servers whose `delete-after=YYYY-M
   offload get <task> <remote-path> <local-path>
   offload ls                                            all offload servers in the project, with cost so far
   offload rm <task>...                                  deletes server and key, checks both are gone, stops the watchdog
+  offload costs                                         last 30 days, next to the price of a dedicated server
   offload clean [--mine | --owner <owner> | --all]      default: only expired servers, orphaned keys and local state
   offload sweeper install|uninstall|status              launchd job: `offload sweep` at login and every 15 minutes
   offload base create <base> [--setup docker|<file>]    snapshot to start servers from; billed while it exists
@@ -44,11 +45,12 @@ import tarfile
 import tempfile
 import time
 import unicodedata
+import urllib.request
 import zlib
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 STATE = Path(os.environ.get("OFFLOAD_STATE_DIR", "~/.local/state/offload-to-hetzner")).expanduser()
 _PROJECT = []  # cache for project_id()
 PREFIX = "offload-"
@@ -80,6 +82,9 @@ def env_number(name, default):
 GET_MAX_BYTES = int(env_number("OFFLOAD_GET_MAX_GB", "20") * 1e9)  # a server cannot fill the Mac's disk
 GET_MAX_ENTRIES = 200_000  # every entry costs memory while the archive streams in, also the skipped ones
 SNAPSHOT_EUR_GB_MONTH = 0.0143  # Hetzner pricing API, 2026-11-09; billed on the compressed size, pro rata
+IPV4_EUR_HOUR = 0.0008  # Hetzner pricing API, 2026-12-25, without VAT; every server has one, billed on top of its price
+COSTS = STATE / "costs.jsonl"  # one line per server deleted from this Mac, without VAT
+DEDICATED_LIST = "https://www.hetzner.com/_resources/app/data/app/live_data_finder.md"  # a table; IPv4 included, without VAT
 # dotenv-style files whose values the secret scan blocks; they are also searched for the token (launchd has no shell env)
 SECRET_FILES = [Path(p).expanduser() for p in os.environ.get("OFFLOAD_SECRET_FILES", "").split(":") if p]
 TOKEN_VAR = os.environ.get("OFFLOAD_TOKEN_VAR", "HCLOUD_TOKEN")
@@ -685,7 +690,7 @@ def cmd_watchdog(argv):
                 note(f"GAVE UP: {kind} of run {run} may still exist, run `offload clean`")
                 sys.exit(1)
             for item in found or []:
-                r = hcloud(kind, "delete", str(item["id"]), check=False)
+                r = delete(kind, item)
                 note(f"{kind} {item['name']}: " + ("deleted" if r.returncode == 0 else f"not deleted: {r.stderr.strip()[:200]}"))
             if found is None:
                 note(f"{kind} list not readable: {LAST_ERROR}")
@@ -734,11 +739,19 @@ def ensure_firewall():
             f"nothing created")
 
 
-def hourly_price(server_type, location):
+def hourly_price(server_type, location, kind="gross"):
     for p in server_type["prices"]:
         if p["location"] == location:
-            return float(p["price_hourly"]["gross"])
+            return float(p["price_hourly"][kind])
     return None
+
+
+def location_of(server):
+    return (server.get("location") or {}).get("name") or server["datacenter"]["location"]["name"]
+
+
+def started_hours(server):  # Hetzner bills every started hour
+    return max(1, math.ceil((time.time() - iso_ts(server["created"])) / 3600))
 
 
 def newest_snapshot(base):
@@ -878,6 +891,23 @@ def cmd_create(a):
         raise
 
 
+def delete(kind, item):
+    """Deletes one listed server or key. Every server offload deletes goes through here, whether rm, clean, the sweeper or
+    the watchdog asked, so its cost is logged here, from what Hetzner listed for it."""
+    r = hcloud(kind, "delete", str(item["id"]), check=False)
+    if kind == "server" and r.returncode == 0:
+        try:
+            t, hours = item["server_type"], started_hours(item)
+            eur = hours * (hourly_price(t, location_of(item), "net") + IPV4_EUR_HOUR)
+            row = {"time": datetime.now().isoformat(timespec="seconds"), "task": item["name"].removeprefix(PREFIX),
+                   "type": t["name"], "cores": t["cores"], "hours": hours, "eur": round(eur, 4)}
+            with open(COSTS, "a") as f:
+                f.write(json.dumps(row) + "\n")
+        except Exception as err:  # noqa: BLE001 (whatever it is, the cleanup goes on)
+            warn(f"cost of {item['name']} not logged: {err!r}")
+    return r
+
+
 def delete_all(kind, selector, tries):
     """Deletes every managed server or key matching the selector; True only once the list is readable and empty."""
     for _ in range(tries):
@@ -885,7 +915,7 @@ def delete_all(kind, selector, tries):
         if found == []:
             return True
         for item in found or []:
-            hcloud(kind, "delete", str(item["id"]), check=False)
+            delete(kind, item)
         time.sleep(3 if found else 15)
     return listing(kind, selector) == []
 
@@ -959,6 +989,8 @@ def cmd_rm(a):
         for run in sorted(runs):
             ok = remove_run(task, run) and ok
         held.close()
+    if not a.forget:
+        hint_dedicated()  # last: a slow or broken price list delays no deletion
     sys.exit(0 if ok else 1)
 
 
@@ -995,7 +1027,7 @@ def clean(everything=False, who=None, grace=0):
             done = remove_run(task, run)
             gone = done or listing("server", f"offload-run={run}") == []  # the server can be gone while its key is not
         else:
-            done = gone = hcloud("server", "delete", str(s["id"]), check=False).returncode == 0
+            done = gone = delete("server", s).returncode == 0
             say(f"{s['name']}: " + ("deleted (it had no run label)" if done else "NOT deleted"))
         ok = ok and done
         if gone:
@@ -1419,18 +1451,55 @@ def cmd_sweeper(a):
 
 
 def cmd_ls(a):
-    now = time.time()
     rows = servers()
     for s in sorted(rows, key=lambda s: s["created"]):
-        labels, loc = s["labels"], (s.get("location") or {}).get("name") or s["datacenter"]["location"]["name"]
+        labels, loc, hours = s["labels"], location_of(s), started_hours(s)
         price = hourly_price(s["server_type"], loc) or 0
-        hours = max(1, math.ceil((now - iso_ts(s["created"])) / 3600))
         expires = int(labels.get("offload-expires", "0") or 0)
         here = "key here" if (read_info(s["name"].removeprefix(PREFIX)) or {}).get("run") == labels.get("offload-run") else "key elsewhere"
         say(f"{s['name']:<34} {s['server_type']['name']:<6} {loc:<5} {s['status']:<9} owner {labels.get('offload-owner', '?'):<12} "
             f"expires {clock(expires) if expires else '?':<16} {hours} h so far = {hours * price:.2f} EUR, {here}")
     if not rows:
         say("no offload servers")
+
+
+def month_costs():
+    """The lines of COSTS from the last 30 days, and the date of its first line (None without any)."""
+    rows = [json.loads(line) for line in COSTS.read_text().splitlines()] if COSTS.exists() else []
+    return [x for x in rows if iso_ts(x["time"]) > time.time() - 30 * 86400], rows[0]["time"][:10] if rows else None
+
+
+def dedicated_offer():
+    """Hetzner's cheapest dedicated server with 8 or more cores and 64 GB RAM as (EUR a month, EUR setup, name), from the
+    list behind its server finder. Raises when that page is not reachable or no longer holds the table."""
+    with urllib.request.urlopen(DEDICATED_LIST, timeout=5) as r:
+        text = r.read().decode()
+    # | [AX42](https://...) | AMD Ryzen 7 (8 cores / 16 threads) | 64 GB DDR5 | storage | GPU | locations | 99.00 | USD | 49.00 / USD |
+    found = re.findall(r"^\| \[([^\]]+)\][^|]*\|[^|]*\((\d+) cores[^|]*\| (\d+) GB[^|]*\|[^|]*\|[^|]*\|[^|]*\|"
+                       r" (?:from )?([\d.]+) \|[^|]*\| (?:from )?([\d.]+)", text, re.M)
+    return min((float(eur), float(setup), name) for name, cores, ram, eur, setup in found if int(cores) >= 8 and int(ram) >= 64)
+
+
+def hint_dedicated():
+    """One line once the last 30 days cost more than a dedicated server a month; silent below that and on any error."""
+    with contextlib.suppress(Exception):
+        eur, setup, name = dedicated_offer()
+        if (total := sum(x["eur"] for x in month_costs()[0])) > eur:
+            say(f"offload servers cost {total:.2f} EUR in the last 30 days, more than a dedicated server of your own ({name}, "
+                f"{eur:.2f} EUR a month + {setup:.2f} EUR setup): that could pay off, tell the user (`offload costs`)")
+
+
+def cmd_costs(a):
+    rows, since = month_costs()
+    total, big = sum(x["eur"] for x in rows), sum(x["eur"] for x in rows if x["cores"] >= 8)
+    say(f"last 30 days: {len(rows)} servers, {total:.2f} EUR" + (f", {big / total:.0%} of it for types with 8 or more cores" if rows else "")
+        + (f" (logged since {since})" if since else ""))
+    try:
+        eur, setup, name = dedicated_offer()
+        say(f"cheapest dedicated server with 8 or more cores and 64 GB RAM: {name}, {eur:.2f} EUR a month + {setup:.2f} EUR setup")
+    except Exception as err:  # noqa: BLE001 (offline, moved, or another format)
+        say(f"no comparison: Hetzner's list of dedicated servers is not readable ({err})")
+    say("IPv4 included, without VAT")
 
 
 def cmd_types(a):
@@ -1908,6 +1977,7 @@ def main():
     s.add_argument("-n", type=int, default=40)
     s.add_argument("-f", "--follow", action="store_true")
     sub.add_parser("ls")
+    sub.add_parser("costs")
     s = sub.add_parser("rm")
     s.add_argument("tasks", nargs="+")
     s.add_argument("--forget", action="store_true", help="drop local key, state and watchdog without asking Hetzner")
@@ -1937,8 +2007,8 @@ def main():
     refresh_bin()
     if a.cmd in ("sweep", "sweeper"):  # sweep loads the token itself and logs a missing one
         return {"sweep": cmd_sweep, "sweeper": cmd_sweeper}[a.cmd](a)
-    if a.cmd == "ssh-args":  # local state only: no cloud token needed
-        return cmd_ssh_args(a)
+    if a.cmd in ("ssh-args", "costs"):  # local state only: no cloud token needed
+        return {"ssh-args": cmd_ssh_args, "costs": cmd_costs}[a.cmd](a)
     token = resolve_token()
     if not token:
         die(f"no Hetzner Cloud token: set ${TOKEN_VAR} (or name another variable in OFFLOAD_TOKEN_VAR), list a file that "
@@ -1946,7 +2016,7 @@ def main():
     remind_tokens()  # before HCLOUD_TOKEN changes: the secret scan needs these tokens too
     use_token(token)  # for hcloud and the watchdog: environment only, never a command line
     {"types": cmd_types, "create": cmd_create, "push": cmd_push, "put": cmd_put, "get": cmd_get, "exec": cmd_exec, "wait": cmd_wait,
-     "ssh-args": cmd_ssh_args, "logs": cmd_logs, "ls": cmd_ls, "rm": cmd_rm, "clean": cmd_clean, "base": cmd_base}[a.cmd](a)
+     "logs": cmd_logs, "ls": cmd_ls, "rm": cmd_rm, "clean": cmd_clean, "base": cmd_base}[a.cmd](a)
 
 
 if __name__ == "__main__":
