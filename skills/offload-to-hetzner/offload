@@ -130,11 +130,12 @@ done
 # journald already writes to the plain /var: make it close that file and open the one in the container
 journalctl --relinquish-var
 journalctl --flush
+touch /run/offload-encrypted
 """
-CHECK_ENCRYPTED = r"""for d in "$@"; do
-  case "$(findmnt -no SOURCE --target "$d")" in /dev/mapper/offload\[*) ;;
-  *) echo "$d is not encrypted. End of /run/offload-encrypt.log:"; tail -n 5 /run/offload-encrypt.log; exit 1;; esac
-done
+CHECK_ENCRYPTED = "[ -e /run/offload-encrypted ] || { tail -n 5 /run/offload-encrypt.log; exit 1; }"
+# For put: says so when a folder is on the plain part of the disk (asks the kernel, so links and .. do not fool it).
+WARN_PLAIN = r"""plain() { case "$(findmnt -no SOURCE --target "$1")" in /dev/mapper/offload*) ;;
+  *) echo "offload: $1 is not on the encrypted part of the disk; use """ + " ".join(ENCRYPTED) + r"""" >&2;; esac; }
 """
 # apt-get update ignores DPkg::Lock::Timeout, and the first-boot package run often holds the lock: own retries.
 DOCKER_SETUP = r"""set -e
@@ -915,8 +916,8 @@ def cmd_create(a):
             f"IP {info['ip']}. Watchdog deletes it at {clock(info['expires'])}. Waiting for SSH ...")
         wait_for_ssh(task, info)
         remote(task, info, BOOT, check=True)
-        if a.encrypt and remote(task, info, CHECK_ENCRYPTED, *ENCRYPTED).returncode:
-            die("the data folders of the new server are not encrypted")
+        if a.encrypt and remote(task, info, CHECK_ENCRYPTED).returncode:
+            die("encrypting the data folders of the new server failed")
         if a.setup:
             run_setup(task, info, a.setup)
         say(f"ready: offload push {task} . | offload exec {task} -- '<command>' | offload rm {task}")
@@ -1596,17 +1597,16 @@ def cmd_put(a):
     task = task_name(a.task)
     info = use(task)
     check_outgoing(a.remote)
-    if not any(PurePosixPath(a.remote).is_relative_to(d) for d in ENCRYPTED):
-        warn(f"{a.remote} is outside the encrypted folders ({' '.join(ENCRYPTED)})")
     src = Path(a.local).expanduser()
     if src.is_file():
         src = src.resolve()  # a link is scanned and sent as its target
         archive = pack(src.parent, [src.name], a.allow)
         try:
             with open(archive, "rb") as f:  # unpacked beside the target, then moved into place with its mode
-                r = remote(task, info, 'set -e; mkdir -p "$(dirname "$1")"; d=$(mktemp -d "$(dirname "$1")/.offload-put.XXXXXX"); '
+                r = remote(task, info, WARN_PLAIN + 'set -e; to=$1; [ ! -d "$to" ] || to=$to/$2; dir=$(dirname "$to"); mkdir -p "$dir"; '
+                           'plain "$dir"; d=$(mktemp -d "$dir/.offload-put.XXXXXX"); '
                            'trap \'rm -rf "$d"\' EXIT; tar -xzf - -C "$d" --no-same-owner --warning=no-unknown-keyword '
-                           '--warning=no-timestamp; mv -f -- "$d/$2" "$1"', a.remote, src.name, stdin=f)
+                           '--warning=no-timestamp; mv -f -- "$d/$2" "$to"', a.remote, src.name, stdin=f)
         finally:
             os.unlink(archive)
         if r.returncode:
@@ -1617,7 +1617,7 @@ def cmd_put(a):
         archive = pack(src.resolve(), files, a.allow, dirs=dirs)  # the folders too, empty ones included
         try:
             with open(archive, "rb") as f:
-                r = remote(task, info, 'mkdir -p "$1" && tar -xzf - -C "$1" --no-same-owner --warning=no-unknown-keyword '
+                r = remote(task, info, WARN_PLAIN + 'mkdir -p "$1" && plain "$1" && tar -xzf - -C "$1" --no-same-owner --warning=no-unknown-keyword '
                            '--warning=no-timestamp', a.remote, stdin=f)
         finally:
             os.unlink(archive)
