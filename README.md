@@ -79,7 +79,7 @@ about making that hard to get wrong:
 - **Results are untrusted.** `get` accepts only plain files below the folder you asked for, never merges into or
   overwrites existing files unless you pass `--merge`, never writes into your home folder or a `Library` folder,
   never writes through symlinks, refuses `.git` and git control files, drops execute bits and has a size limit.
-- **Encrypted data folders.** Everything a job writes (`/root`, `/tmp`, `/var` with Docker, and so on) lives in an
+- **Encrypted data folders.** The folders jobs work in (`/root`, `/tmp`, `/var` with Docker, and so on) live in an
   encrypted container whose key exists only in the server's memory. When the server is deleted, the key is gone, and
   what is left on Hetzner's disks cannot be read. `create` refuses a server where this did not work.
 - **Locked-down servers.** Each server gets its own SSH key and a host key made on your Mac (no trust on first

@@ -70,8 +70,8 @@ target; inside `push` and folder `put`, links travel as links and their targets 
 
 Every server keeps its data folders (`/root`, `/home`, `/srv`, `/opt`, `/mnt`, `/data`, `/tmp` and `/var`, so Docker and
 databases too) in an encrypted container on its disk. The random key exists only in the server's memory and is gone with
-the server, so nothing readable is left on Hetzner's disks. If the encryption fails, `create` deletes the server again.
-There is nothing to switch on.
+the server, so nothing readable is left on Hetzner's disks. `create` checks every folder and deletes the server if one is
+not encrypted. There is nothing to switch on.
 
 - **Put data only into these folders.** `/usr`, `/etc` and other top-level folders such as `/workspace` are on the plain
   part of the disk. `put` prints a warning for them; `exec` cannot.
@@ -81,7 +81,8 @@ There is nothing to switch on.
 - Hetzner volumes you attach yourself are not encrypted, and neither are base snapshots. Put toolchains into a base,
   never data. What a base holds in these folders (Docker images, say) is copied into the container at boot and needs the
   space twice.
-- 10 GB of the disk stay outside the container for packages: a cx23 has 25 GB for data, a cx43 131 GB. Sequential direct
+- 10 GB of the disk stay outside the container for packages: a cx23 has 25 GB for data, a cx43 131 GB. Bigger toolchains
+  belong under `/opt`; once the plain part is full, writes to the data folders fail with I/O errors. Sequential direct
   I/O reached 490 to 750 MB/s on servers with 2 to 8 cores (850 to 1,600 MB/s without encryption on a cx23); unpacking
   many small files took the same time.
 

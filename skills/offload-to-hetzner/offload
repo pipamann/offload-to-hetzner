@@ -132,11 +132,13 @@ journalctl --relinquish-var
 journalctl --flush
 touch /run/offload-encrypted
 """
-CHECK_ENCRYPTED = "[ -e /run/offload-encrypted ] || { tail -n 5 /run/offload-encrypt.log; exit 1; }"
-# For put: says so when a folder is on the plain part of the disk (asks the kernel, so links and .. do not fool it).
-WARN_PLAIN = r"""plain() { case "$(findmnt -no SOURCE --target "$1")" in /dev/mapper/offload*) ;;
-  *) echo "offload: $1 is not on the encrypted part of the disk; use """ + " ".join(ENCRYPTED) + r"""" >&2;; esac; }
+# Asks the kernel which device a folder is on, so links, .. and later mounts do not fool it.
+IS_ENCRYPTED = r"""encrypted() { [ "$(lsblk -ndo TYPE "$(findmnt -nvo SOURCE --target "$1")" 2>/dev/null)" = crypt ]; }
 """
+CHECK_ENCRYPTED = IS_ENCRYPTED + r"""for d in "$@"; do [ -e /run/offload-encrypted ] && encrypted "$d" ||
+  { echo "$d is not encrypted. End of /run/offload-encrypt.log:"; tail -n 5 /run/offload-encrypt.log; exit 1; }; done
+"""
+WARN_PLAIN = IS_ENCRYPTED + 'plain() { encrypted "$1" || echo "offload: $1 is not encrypted; use ' + " ".join(ENCRYPTED) + '" >&2; }\n'
 # apt-get update ignores DPkg::Lock::Timeout, and the first-boot package run often holds the lock: own retries.
 DOCKER_SETUP = r"""set -e
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
@@ -916,7 +918,7 @@ def cmd_create(a):
             f"IP {info['ip']}. Watchdog deletes it at {clock(info['expires'])}. Waiting for SSH ...")
         wait_for_ssh(task, info)
         remote(task, info, BOOT, check=True)
-        if a.encrypt and remote(task, info, CHECK_ENCRYPTED).returncode:
+        if a.encrypt and remote(task, info, CHECK_ENCRYPTED, *ENCRYPTED).returncode:
             die("encrypting the data folders of the new server failed")
         if a.setup:
             run_setup(task, info, a.setup)
@@ -1606,7 +1608,7 @@ def cmd_put(a):
                 r = remote(task, info, WARN_PLAIN + 'set -e; to=$1; [ ! -d "$to" ] || to=$to/$2; dir=$(dirname "$to"); mkdir -p "$dir"; '
                            'plain "$dir"; d=$(mktemp -d "$dir/.offload-put.XXXXXX"); '
                            'trap \'rm -rf "$d"\' EXIT; tar -xzf - -C "$d" --no-same-owner --warning=no-unknown-keyword '
-                           '--warning=no-timestamp; mv -f -- "$d/$2" "$to"', a.remote, src.name, stdin=f)
+                           '--warning=no-timestamp; mv -fT -- "$d/$2" "$to"', a.remote, src.name, stdin=f)
         finally:
             os.unlink(archive)
         if r.returncode:
