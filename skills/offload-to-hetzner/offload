@@ -6,7 +6,8 @@ $HCLOUD_TOKEN, or the variable named in $OFFLOAD_TOKEN_VAR, looked up in the env
 $OFFLOAD_SECRET_FILES, then in hcloud's active context. The token travels only as an environment variable, never on
 a command line. Every server gets its own SSH key, labels for owner, task, run and expiry, and a watchdog on this Mac
 that deletes server and key at the expiry time, also right after the Mac wakes up. A launchd job (the sweeper) covers
-reboots and crashes, and reminds you of other servers whose `delete-after=YYYY-MM-DD` label date has passed.
+reboots and crashes, and reminds you of other servers whose `delete-after=YYYY-MM-DD` label date has passed. The data
+folders of every server are encrypted with a key that exists only in its memory, so a reboot loses them.
 
   offload types [--location fsn1]                       live prices of the server types on sale
   offload create <task> [--type cx53] [--location fsn1] [--ttl 4h] [--from <base>] [--setup docker|<file>]
@@ -50,7 +51,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 STATE = Path(os.environ.get("OFFLOAD_STATE_DIR", "~/.local/state/offload-to-hetzner")).expanduser()
 _PROJECT = []  # cache for project_id()
 PREFIX = "offload-"
@@ -68,6 +69,7 @@ def by_price(server_type):
 DEFAULT_TYPE = os.environ.get("OFFLOAD_TYPE", "cx53")
 FIREWALL = "offload-ssh-only"  # one shared firewall, free of charge: only SSH and ping reach the servers
 JOBS = "/root/offload-jobs"
+ENCRYPTED = ["/root", "/home", "/srv", "/opt", "/mnt", "/data", "/tmp", "/var"]  # on the encrypted container, see ENCRYPT
 KEEP = os.environ.get("OFFLOAD_KEEP", "node_modules .venv").split()  # heavy folders push keeps on the server
 WAIT_MARGIN = 15 * 60  # wait stops this long before the expiry, so get still has time
 ORPHAN_AGE = 15 * 60  # clean leaves younger keys and state alone, in addition to the per-task lock
@@ -100,6 +102,40 @@ HCLOUD_TIMEOUT = 600  # seconds per hcloud call: hcloud itself has no HTTP timeo
 WATCHDOG_MARK = "offload-watchdog"  # in the watchdog's argv, so a reused PID is never taken for it
 
 BOOT = "cloud-init status --wait >/dev/null 2>&1 || true"
+# Runs on every boot through cloud-init's bootcmd, before sshd, Docker and apt start: moves the data folders into a
+# dm-crypt container whose random key exists only in the server's memory. So nothing readable is left on Hetzner's disks
+# once the server is deleted. A reboot loses the key as well: the server comes back with a new, empty container. That is
+# why the file system has no journal: there is nothing to recover. The container file is sparse and leaves 10 GB for /usr.
+ENCRYPT = r"""set -eu
+exec > /run/offload-encrypt.log 2>&1
+[ ! -e /dev/mapper/offload ] || exit 0
+root=$(findmnt -no SOURCE /) img=/.offload.img
+rm -f "$img"
+# cloud-init would grow the root file system only later in this boot
+growpart "/dev/$(lsblk -dno PKNAME "$root")" "$(cat "/sys/class/block/${root##*/}/partition")" || true
+resize2fs "$root"
+free=$(df --output=avail -BM / | tail -n 1 | tr -dc 0-9)
+truncate -s "$((free - 10240))M" "$img"
+loop=$(losetup --find --show --direct-io=on "$img")
+head -c 64 /dev/random | cryptsetup open --type plain --cipher aes-xts-plain64 --key-size 512 --sector-size 4096 \
+  --perf-no_read_workqueue --perf-no_write_workqueue --key-file - "$loop" offload
+mkfs.ext4 -q -m 0 -O ^has_journal -E lazy_itable_init=1,nodiscard /dev/mapper/offload
+mkdir -p /run/offload
+mount -o noatime,noinit_itable /dev/mapper/offload /run/offload
+for d in """ + " ".join(ENCRYPTED) + r"""; do
+  mkdir -p "$d" "/run/offload$d"
+  cp -a "$d/." "/run/offload$d/"
+  mount --bind "/run/offload$d" "$d"
+done
+# journald already writes to the plain /var: make it close that file and open the one in the container
+journalctl --relinquish-var
+journalctl --flush
+"""
+CHECK_ENCRYPTED = r"""for d in "$@"; do
+  case "$(findmnt -no SOURCE --target "$d")" in /dev/mapper/offload\[*) ;;
+  *) echo "$d is not encrypted. End of /run/offload-encrypt.log:"; tail -n 5 /run/offload-encrypt.log; exit 1;; esac
+done
+"""
 # apt-get update ignores DPkg::Lock::Timeout, and the first-boot package run often holds the lock: own retries.
 DOCKER_SETUP = r"""set -e
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
@@ -830,6 +866,8 @@ def cmd_create(a):
     host_pub = (d / "hostkey.pub").read_text().strip()
     (d / "known_hosts").write_text(f"{name} {' '.join(host_pub.split()[:2])}\n")
     cloud_config = {"ssh_deletekeys": True, "ssh_keys": {"ed25519_private": (d / "hostkey").read_text(), "ed25519_public": host_pub}}
+    if a.encrypt:
+        cloud_config["bootcmd"] = [["bash", "-c", ENCRYPT]]
     (d / "user-data").write_text("#cloud-config\n" + json.dumps(cloud_config) + "\n")
     os.chmod(d / "user-data", 0o600)
     now = int(time.time())
@@ -877,6 +915,8 @@ def cmd_create(a):
             f"IP {info['ip']}. Watchdog deletes it at {clock(info['expires'])}. Waiting for SSH ...")
         wait_for_ssh(task, info)
         remote(task, info, BOOT, check=True)
+        if a.encrypt and remote(task, info, CHECK_ENCRYPTED, *ENCRYPTED).returncode:
+            die("the data folders of the new server are not encrypted")
         if a.setup:
             run_setup(task, info, a.setup)
         say(f"ready: offload push {task} . | offload exec {task} -- '<command>' | offload rm {task}")
@@ -1556,6 +1596,8 @@ def cmd_put(a):
     task = task_name(a.task)
     info = use(task)
     check_outgoing(a.remote)
+    if not any(PurePosixPath(a.remote).is_relative_to(d) for d in ENCRYPTED):
+        warn(f"{a.remote} is outside the encrypted folders ({' '.join(ENCRYPTED)})")
     src = Path(a.local).expanduser()
     if src.is_file():
         src = src.resolve()  # a link is scanned and sent as its target
@@ -1818,7 +1860,7 @@ def cmd_wait(a):
             code = int(state.split()[1])
             break
         if state == "missing":
-            die(f"no job {job} on {PREFIX}{task}")
+            die(f"no job {job} on {PREFIX}{task} (if the server rebooted, its data and jobs are gone)")
         if state == "dead":
             show_tail(task, info, job, 30)
             die(f"job {job} ended without an exit status (killed, or the server rebooted)")
@@ -1879,7 +1921,8 @@ def cmd_base(a):
         return
     task = f"base-{base}"
     # create's task lock stays held until the builder is gone, so no rm or clean can step in between
-    held = cmd_create(argparse.Namespace(task=task, type=a.type, location=a.location, ttl="2h", base=None, setup=a.setup))  # noqa: F841
+    held = cmd_create(argparse.Namespace(task=task, type=a.type, location=a.location, ttl="2h", base=None, setup=a.setup,
+                                         encrypt=False))  # a snapshot could not be read without the key  # noqa: F841
     info = need(task)
     try:
         remote(task, info, SEAL, check=True)
@@ -1945,6 +1988,7 @@ def main():
     s.add_argument("--ttl", default="4h")
     s.add_argument("--from", dest="base")
     s.add_argument("--setup", help="docker, or a local setup script")
+    s.set_defaults(encrypt=True)  # every server; only the builder of a base snapshot goes without
     s = sub.add_parser("push")
     s.add_argument("task")
     s.add_argument("local", nargs="?", default=".")

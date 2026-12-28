@@ -9,7 +9,7 @@ description: >
   to Vercel's offload-to-sandbox: every server gets its own SSH key, labels, an expiry and a watchdog, and a cx53
   (16 cores, 32 GB) costs about 0.05 EUR per hour.
 metadata:
-  version: "1.4.0"
+  version: "1.5.0"
   homepage: https://github.com/pipamann/offload-to-hetzner
 ---
 
@@ -65,6 +65,24 @@ For a false positive, check the file, then pass `--allow <path or glob>` (repeat
 Commands, `--cwd` and remote paths are scanned too, because your shell expands `"$VAR"` before `offload` sees it.
 Write remote commands in single quotes. `put` of a symlink and a `--setup` symlink are scanned and sent as their
 target; inside `push` and folder `put`, links travel as links and their targets stay home.
+
+## Encryption
+
+Every server keeps its data folders (`/root`, `/home`, `/srv`, `/opt`, `/mnt`, `/data`, `/tmp` and `/var`, so Docker and
+databases too) in an encrypted container on its disk. The random key exists only in the server's memory and is gone with
+the server, so nothing readable is left on Hetzner's disks. `create` checks every folder and deletes the server if one is
+not encrypted. There is nothing to switch on.
+
+- **Put data only into these folders.** `/usr`, `/etc` and other top-level folders such as `/workspace` are on the plain
+  part of the disk. `put` prints a warning for them; `exec` cannot.
+- **A reboot loses all data**, because the key is gone. The server comes back with empty folders; delete it and create a
+  new one. Do not run jobs that reboot the server.
+- It protects the disk, not the running server: whoever is root there reads everything.
+- Hetzner volumes you attach yourself are not encrypted, and neither are base snapshots. Put toolchains into a base,
+  never data.
+- 10 GB of the disk stay outside the container for packages: a cx23 has 25 GB for data, a cx43 131 GB. Sequential direct
+  I/O reached 490 to 750 MB/s on servers with 2 to 8 cores (850 to 1,600 MB/s without encryption on a cx23); unpacking
+  many small files took the same time.
 
 ## Typical session
 

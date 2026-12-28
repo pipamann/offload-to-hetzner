@@ -79,6 +79,9 @@ about making that hard to get wrong:
 - **Results are untrusted.** `get` accepts only plain files below the folder you asked for, never merges into or
   overwrites existing files unless you pass `--merge`, never writes into your home folder or a `Library` folder,
   never writes through symlinks, refuses `.git` and git control files, drops execute bits and has a size limit.
+- **Encrypted data folders.** Everything a job writes (`/root`, `/tmp`, `/var` with Docker, and so on) lives in an
+  encrypted container whose key exists only in the server's memory. When the server is deleted, the key is gone, and
+  what is left on Hetzner's disks cannot be read. `create` refuses a server where this did not work.
 - **Locked-down servers.** Each server gets its own SSH key and a host key made on your Mac (no trust on first
   use), and a firewall that only lets SSH and ping in. Servers get an IPv4 address only, so each uses one of your
   account's primary IPs instead of two.
@@ -161,6 +164,7 @@ increase") can be approved within seconds.
   is welcome as a pull request.
 - While your Mac sleeps, is off or offline, nothing deletes anything. A forgotten server bills until the Mac is
   back; end every task with `offload rm`.
+- A reboot loses everything on the server, because its encryption key exists only in memory.
 - The secret scan cannot recognise secrets it does not know and that have no known format.
 - Hetzner bills every started hour, even for a five-minute server.
 - Hetzner has restricted the creation of new cloud servers since June 2026 for new customers and some existing
