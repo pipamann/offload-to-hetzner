@@ -89,6 +89,22 @@ about making that hard to get wrong:
   own servers.
 - **Base snapshots.** Install a toolchain once and start servers from it in about 45 seconds.
 
+### What the encryption costs
+
+Without → with encryption, both on the same server and disk, mean of two alternating rounds, measured with 1.5.0 on
+2026-12-29:
+
+| | cx23 (2 cores) | cx43 (8 cores) | cax11 (2 Arm cores) |
+|---|---|---|---|
+| Write large files | 340 → 280 MB/s | 1,300 → 930 MB/s | 790 → 480 MB/s |
+| Read large files | 1,060 → 500 MB/s | 1,280 → 730 MB/s | 1,540 → 600 MB/s |
+| Unpack 31,000 small files (390 MB) | 4.1 → 4.4 s | 2.0 → 1.8 s | 1.4 → 1.5 s |
+| Read them back, nothing cached | 12.6 → 19.1 s | 6.7 → 10.0 s | 6.1 → 10.3 s |
+| Compile Redis 7.4.1, nothing cached | not measured | 77.9 → 77.8 s | not measured |
+
+Shared servers of one type differ a lot from host to host (another cx23 wrote 850 MB/s without encryption the day
+before), so compare the two values of a cell rather than the server types.
+
 ## Install
 
 Requirements: macOS, Python 3.11+, the [`hcloud` CLI](https://github.com/hetznercloud/cli), and a Hetzner Cloud

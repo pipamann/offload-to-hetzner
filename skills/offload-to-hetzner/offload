@@ -51,7 +51,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 STATE = Path(os.environ.get("OFFLOAD_STATE_DIR", "~/.local/state/offload-to-hetzner")).expanduser()
 _PROJECT = []  # cache for project_id()
 PREFIX = "offload-"

@@ -9,7 +9,7 @@ description: >
   to Vercel's offload-to-sandbox: every server gets its own SSH key, labels, an expiry and a watchdog, and a cx53
   (16 cores, 32 GB) costs about 0.05 EUR per hour.
 metadata:
-  version: "1.5.0"
+  version: "1.5.1"
   homepage: https://github.com/pipamann/offload-to-hetzner
 ---
 
@@ -82,9 +82,10 @@ not encrypted. There is nothing to switch on.
   never data. What a base holds in these folders (Docker images, say) is copied into the container at boot and needs the
   space twice.
 - 10 GB of the disk stay outside the container for packages: a cx23 has 25 GB for data, a cx43 131 GB. Bigger toolchains
-  belong under `/opt`; once the plain part is full, writes to the data folders fail with I/O errors. Sequential direct
-  I/O reached 490 to 750 MB/s on servers with 2 to 8 cores (850 to 1,600 MB/s without encryption on a cx23); unpacking
-  many small files took the same time.
+  belong under `/opt`; once the plain part is full, writes to the data folders fail with I/O errors.
+- Speed compared with the plain disk of the same server (cx23, cx43, cax11): large files are written 20 to 40 % and read
+  40 to 60 % slower (still 280 to 930 MB/s), unpacking 31,000 small files takes the same time, reading them back uncached
+  1.5 to 1.7 times as long, compiling Redis the same time. Table in the README.
 
 ## Typical session
 
