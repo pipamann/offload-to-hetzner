@@ -51,7 +51,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 STATE = Path(os.environ.get("OFFLOAD_STATE_DIR", "~/.local/state/offload-to-hetzner")).expanduser()
 _PROJECT = []  # cache for project_id()
 PREFIX = "offload-"
@@ -620,51 +620,46 @@ def pack(base, files, allow, dirs=()):
     """Builds the upload as a .tar.gz on this Mac from exactly the bytes the scan saw, so a file changed afterwards
     cannot slip through, and blocks it when a name suggests credentials, or a name, a link target or content holds a
     known secret value or a common token format. Blind to secrets that are neither known here nor in a known format.
-    Returns the archive's path; the caller deletes it."""
+    Returns the archive as an open file without a name: the system frees its space once this command and its ssh are
+    gone, also after a kill."""
     values, rx = secret_matchers(base)
     overlap = max([len(v) for v in values] + [200])
     hits, allowed, size = [], 0, 0
-    fd, out = tempfile.mkstemp(prefix="upload-", suffix=".tgz", dir=STATE)
-    os.close(fd)
-    try:
-        with tarfile.open(out, "w:gz", compresslevel=6) as tf:
-            for rel in dirs:
-                if not any(fnmatch.fnmatch(rel, g) for g in allow) and (why := name_hit(rel, values, rx)):
-                    hits.append(f"{redact(rel, values, rx)}/: {why}")
+    out = tempfile.TemporaryFile(dir=STATE)
+    with tarfile.open(fileobj=out, mode="w:gz", compresslevel=6) as tf:
+        for rel in dirs:
+            if not any(fnmatch.fnmatch(rel, g) for g in allow) and (why := name_hit(rel, values, rx)):
+                hits.append(f"{redact(rel, values, rx)}/: {why}")
+                continue
+            tf.add(base / rel, arcname=rel, recursive=False)
+        for rel in files:
+            check = not any(fnmatch.fnmatch(rel, g) for g in allow)
+            allowed += not check
+            if check and (why := name_hit(rel, values, rx)):
+                hits.append(f"{redact(rel, values, rx)}: {why}")
+                continue
+            tf.inodes.clear()  # each path as itself: a second name of the same file must not become a hard-link entry
+            info = tf.gettarinfo(str(base / rel), arcname=rel)  # a link stays a link; its target stays home
+            if info.issym():
+                if check and (why := find_secret(info.linkname.encode(errors="surrogateescape"), values, rx)):
+                    hits.append(f"{redact(rel, values, rx)}: the link target {why}")
                     continue
-                tf.add(base / rel, arcname=rel, recursive=False)
-            for rel in files:
-                check = not any(fnmatch.fnmatch(rel, g) for g in allow)
-                allowed += not check
-                if check and (why := name_hit(rel, values, rx)):
-                    hits.append(f"{redact(rel, values, rx)}: {why}")
-                    continue
-                tf.inodes.clear()  # each path as itself: a second name of the same file must not become a hard-link entry
-                info = tf.gettarinfo(str(base / rel), arcname=rel)  # a link stays a link; its target stays home
-                if info.issym():
-                    if check and (why := find_secret(info.linkname.encode(errors="surrogateescape"), values, rx)):
-                        hits.append(f"{redact(rel, values, rx)}: the link target {why}")
-                        continue
-                    tf.addfile(info)
-                elif info.isreg():
-                    size += info.size
-                    with open(base / rel, "rb") as f:
-                        gzip_scan = rel.lower().endswith((".gz", ".tgz"))
-                        reader = ScanReader(f, values, rx, overlap, gzip_scan=gzip_scan) if check else f
-                        try:
-                            tf.addfile(info, reader)
-                        except OSError:
-                            die(f"{redact(rel, values, rx)} changed while it was packed; nothing uploaded, try again")
-                    if check:
-                        reader.finish()
-                        if reader.why:
-                            hits.append(f"{redact(rel, values, rx)}: {reader.why}")
-    except BaseException:
-        os.unlink(out)
-        raise
-    if hits:
-        os.unlink(out)
+                tf.addfile(info)
+            elif info.isreg():
+                size += info.size
+                with open(base / rel, "rb") as f:
+                    gzip_scan = rel.lower().endswith((".gz", ".tgz"))
+                    reader = ScanReader(f, values, rx, overlap, gzip_scan=gzip_scan) if check else f
+                    try:
+                        tf.addfile(info, reader)
+                    except OSError:
+                        die(f"{redact(rel, values, rx)} changed while it was packed; nothing uploaded, try again")
+                if check:
+                    reader.finish()
+                    if reader.why:
+                        hits.append(f"{redact(rel, values, rx)}: {reader.why}")
     report(hits, len(files), size, values, allowed)
+    out.seek(0)
     return out
 
 
@@ -1585,12 +1580,8 @@ def cmd_push(a):
             skipped.append(rel)  # submodules and nested repositories
     if skipped:
         say(f"not pushed (submodules or nested repositories): {', '.join(skipped[:10])}")
-    archive = pack(local, files, a.allow)
-    try:
-        with open(archive, "rb") as f:
-            r = remote(task, info, PUSH, remote_dir, *KEEP, stdin=f)
-    finally:
-        os.unlink(archive)
+    with pack(local, files, a.allow) as archive:
+        r = remote(task, info, PUSH, remote_dir, *KEEP, stdin=archive)
     if r.returncode:
         die(f"push failed (ssh {r.returncode}); the remote folder may be the old or the new tree, push again")
 
@@ -1602,27 +1593,19 @@ def cmd_put(a):
     src = Path(a.local).expanduser()
     if src.is_file():
         src = src.resolve()  # a link is scanned and sent as its target
-        archive = pack(src.parent, [src.name], a.allow)
-        try:
-            with open(archive, "rb") as f:  # unpacked beside the target, then moved into place with its mode
-                r = remote(task, info, WARN_PLAIN + 'set -e; to=$1; [ ! -d "$to" ] || to=$to/$2; dir=$(dirname "$to"); mkdir -p "$dir"; '
-                           'plain "$dir"; d=$(mktemp -d "$dir/.offload-put.XXXXXX"); '
-                           'trap \'rm -rf "$d"\' EXIT; tar -xzf - -C "$d" --no-same-owner --warning=no-unknown-keyword '
-                           '--warning=no-timestamp; mv -fT -- "$d/$2" "$to"', a.remote, src.name, stdin=f)
-        finally:
-            os.unlink(archive)
+        with pack(src.parent, [src.name], a.allow) as archive:  # unpacked beside the target, then moved into place with its mode
+            r = remote(task, info, WARN_PLAIN + 'set -e; to=$1; [ ! -d "$to" ] || to=$to/$2; dir=$(dirname "$to"); mkdir -p "$dir"; '
+                       'plain "$dir"; d=$(mktemp -d "$dir/.offload-put.XXXXXX"); '
+                       'trap \'rm -rf "$d"\' EXIT; tar -xzf - -C "$d" --no-same-owner --warning=no-unknown-keyword '
+                       '--warning=no-timestamp; mv -fT -- "$d/$2" "$to"', a.remote, src.name, stdin=archive)
         if r.returncode:
             die(f"put failed (exit {r.returncode})")
     elif src.is_dir():
         files = sorted(str(p.relative_to(src)) for p in src.rglob("*") if p.is_file() or p.is_symlink())
         dirs = sorted(str(p.relative_to(src)) for p in src.rglob("*") if p.is_dir() and not p.is_symlink())
-        archive = pack(src.resolve(), files, a.allow, dirs=dirs)  # the folders too, empty ones included
-        try:
-            with open(archive, "rb") as f:
-                r = remote(task, info, WARN_PLAIN + 'mkdir -p "$1" && plain "$1" && tar -xzf - -C "$1" --no-same-owner --warning=no-unknown-keyword '
-                           '--warning=no-timestamp', a.remote, stdin=f)
-        finally:
-            os.unlink(archive)
+        with pack(src.resolve(), files, a.allow, dirs=dirs) as archive:  # the folders too, empty ones included
+            r = remote(task, info, WARN_PLAIN + 'mkdir -p "$1" && plain "$1" && tar -xzf - -C "$1" --no-same-owner --warning=no-unknown-keyword '
+                       '--warning=no-timestamp', a.remote, stdin=archive)
         if r.returncode:
             die(f"put failed (ssh {r.returncode})")
     else:
